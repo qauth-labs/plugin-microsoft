@@ -133,9 +133,7 @@ export function isMicrosoftMultiTenant(tenant: string): tenant is MicrosoftMulti
  * The server's provider config for a parsed config: the tenant's v2.0 issuer,
  * read by discovery, and for a multi-tenant endpoint its issuer template; the
  * client secret in the token request's body (`client_secret_post`); ID tokens
- * signed with RS256, as the platform signs them. Changing the tenant changes
- * the issuer, where the server binds the stored client secret, so the admin
- * API asks for the secret again.
+ * signed with RS256, as the platform signs them.
  */
 function microsoftUpstreamConfig(config: MicrosoftConfig): UpstreamOidcProviderConfig {
   return {
@@ -171,6 +169,10 @@ export const upstreamOidcPreset = defineUpstreamOidcPreset<MicrosoftConfig>({
   origins: MICROSOFT_ORIGINS,
   configSchema: microsoftConfigSchema,
   upstreamConfig: microsoftUpstreamConfig,
+  // The tenant is in the issuer's path and the token endpoint's, so it decides
+  // where the client secret is sent: a configure that changes it must send the
+  // secret again. The client id moves nothing.
+  secretDestinationMembers: ['tenant'],
   attributes: MICROSOFT_ATTRIBUTES,
 });
 

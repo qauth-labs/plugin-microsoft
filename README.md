@@ -22,8 +22,13 @@ and has its own version line.
 
 | Plugin       | QAuth server               | AuthMethod contract        | Plugin SDK |
 | ------------ | -------------------------- | -------------------------- | ---------- |
+| `0.2.0`      | `0.4`                      | `qauth-auth-method/1-rc.1` | `0.4.0`    |
 | `0.1.0`      | `0.2.3` and later on `0.2` | `qauth-auth-method/1-rc.0` | `0.2.3`    |
 | `0.1.0-rc.0` | `0.2.3` and later on `0.2` | `qauth-auth-method/1-rc.0` | `0.2.3`    |
+
+QAuth `0.4` does not start with a plugin made for `1-rc.0`, and an older QAuth
+does not take one made for `1-rc.1`: change the two together
+([Move from 0.1.0](#move-from-010)).
 
 ## How it signs a person in
 
@@ -44,6 +49,7 @@ plugin with a server release.
 | ID token algorithms   | `RS256`                                                             |
 | Origins it calls      | `https://login.microsoftonline.com`, `https://graph.microsoft.com`  |
 | Redirect URI          | `https://<realm host>/upstream/microsoft/callback`                  |
+| A new sign-in         | `prompt=login`, `max_age=0` and a request for `auth_time` (below)   |
 
 Every call goes through the egress client QAuth hands the plugin, and only to
 those two origins: the issuer and every endpoint the discovery document names
@@ -75,8 +81,24 @@ account.
 A domain name (`contoso.onmicrosoft.com`) is not taken as the tenant, since
 the v2.0 issuer names the tenant id, which the server compares. Nor is
 `consumers`, whose discovery document names another issuer than its own
-path. Changing the tenant changes the issuer the client secret is bound to,
-so the admin API asks for the secret again.
+path. The tenant decides where the client secret is sent, so a configure that
+changes it must send the secret again; one that changes only the client id
+keeps the stored secret.
+
+### A sign-in that must be a new one
+
+An application asks for one with `prompt=login` or `max_age`. QAuth then sends
+Microsoft `prompt=login`, which makes the person enter their credentials again,
+with `max_age=0` and a request for the `auth_time` claim, and the ID token's
+`auth_time` decides: without it, or with an old one, nobody is signed in and no
+account is started.
+
+`auth_time` is one of the platform's
+[optional claims](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference):
+add it to the app registration's ID token (step 1 below). Microsoft's
+documentation lists neither `max_age` nor a `claims` parameter that asks for
+`auth_time`, so do not count on the request alone to bring it. This has not
+been tried against Microsoft itself. Other sign-ins need none of this.
 
 ### Attributes
 
@@ -103,8 +125,7 @@ provider changes its brand assets, and a copy here would go stale.
 
 ## Install it (operators)
 
-You need QAuth `0.2.3` or later, and an image you build on top of QAuth's
-released one.
+You need QAuth `0.4`, and an image you build on top of QAuth's released one.
 
 ### 1. Register the app in Microsoft Entra ID
 
@@ -119,16 +140,17 @@ application:
   `microsoftRedirectUri(realmOrigin)` of this package builds it.
 - **Certificates & secrets**: add a client secret and keep its value.
 - **Token configuration**: add the optional ID token claims `email` and, for
-  verified addresses, `xms_edov`; `given_name` and `family_name` if you want
-  them.
+  verified addresses, `xms_edov`; `auth_time`, for applications that ask for
+  a new sign-in; `given_name` and `family_name` if you want them.
 
 Keep the **Application (client) ID** and, for a fixed tenant, the
 **Directory (tenant) ID** from the registration's overview.
 
 ### 2. Add the package to the server image
 
-The image is a self-contained tree under `/app`. Install the plugin into a
-separate stage, nested, so it brings its own copy of the plugin SDK, and copy
+The image is Debian 13 and runs one bundled program, `/app/main.js`, which
+imports a listed plugin from `/app/node_modules/<package name>`. Install the
+plugin into a separate stage, nested, so it brings its own copy of the plugin SDK, and copy
 it in. `--omit=peer` makes it use the server's own `zod`; `--ignore-scripts`
 runs no install script. Pin the server image by digest and the plugin by
 version, and install from a lockfile you have read, so every build gets the
@@ -139,16 +161,16 @@ your build context, without installing anything:
 mkdir plugins && cd plugins
 npm init --yes > /dev/null
 npm install --package-lock-only --save-exact --omit=dev --omit=peer \
-  --install-strategy=nested --ignore-scripts @qauth-labs/plugin-microsoft@0.1.0
+  --install-strategy=nested --ignore-scripts @qauth-labs/plugin-microsoft@0.2.0
 ```
 
 Read `package-lock.json` and commit both files. Then:
 
 ```dockerfile
-ARG QAUTH_IMAGE=ghcr.io/qauth-labs/qauth/auth-server:0.2.3@sha256:<digest>
+ARG QAUTH_IMAGE=ghcr.io/qauth-labs/qauth/auth-server:0.4.0@sha256:<digest>
 
 # The build stage writes the files the server will run: pin it by digest too.
-FROM node:26-alpine@sha256:<digest> AS plugin
+FROM node:26-trixie-slim@sha256:<digest> AS plugin
 WORKDIR /plugin
 COPY plugins/package.json plugins/package-lock.json ./
 RUN npm ci --omit=dev --omit=peer --install-strategy=nested --ignore-scripts
@@ -158,6 +180,10 @@ COPY --from=plugin --chown=nodejs:nodejs \
   /plugin/node_modules/@qauth-labs/plugin-microsoft \
   /app/node_modules/@qauth-labs/plugin-microsoft
 ```
+
+Run the same image for every service role: a process of the `web` role imports
+the plugin, and one that serves only the admin API reads its manifest,
+`qauth-plugin.json`, and runs none of its code.
 
 Rebuild it at every QAuth upgrade, with the lockfile moved to the plugin
 version made for that release. To know the package was built by this
@@ -200,9 +226,14 @@ the plugin's name):
 3. Enable it: `POST /admin/v1-rc.0/realms/{realm}/plugins/microsoft/enable`
    with `{"version": <current version>}`.
 
+Both name the state they act on twice: its `version` in the body, and the
+`ETag` of the plugin's last read
+(`GET /admin/v1-rc.0/realms/{realm}/plugins/microsoft`) in `If-Match`. Without
+the header the answer is `428`; once the plugin's state moved it is `412`.
+
 Setting the configuration and enabling the plugin are security operations:
-each needs an approval (`QAuth-Approval` header), as QAuth's admin API
-documentation describes.
+each needs a sign-in at most five minutes old and an approval
+(`QAuth-Approval` header), as QAuth's admin API documentation describes.
 
 | Setting        | Required | What it is                                                                                  |
 | -------------- | -------- | ------------------------------------------------------------------------------------------- |
@@ -215,8 +246,33 @@ seal the secret again and send it with the new tenant.
 
 Once enabled, the realm's sign-in offers Microsoft, and an application can
 send the browser straight to it with `qauth_upstream=microsoft` on
-`/oauth/authorize`. A first sign-in creates an account when the realm allows
-sign-up.
+`/oauth/authorize`. A first sign-in asks the person whether to start a new
+account, when the realm allows sign-up, or to join one they have.
+
+### Move from 0.1.0
+
+`0.1.0` runs on QAuth `0.2` and `0.2.0` on QAuth `0.4`, so the plugin moves with
+the server:
+
+1. Read QAuth's [upgrade guide](https://docs.qauth.dev/operate/upgrades/). QAuth
+   `0.4` draws no sign-in page itself: the ceremony app must run behind the
+   realm's origin first.
+2. Build the image again as in step 2 above: QAuth `0.4.0`, this plugin at
+   `0.2.0`, and a Debian build stage in place of Alpine.
+3. Upgrade as the guide says. `AUTH_METHOD_PLUGINS` and `PLUGIN_API_ENABLED`
+   stay as they are.
+
+No realm is configured again: the plugin's name, type and callback are the
+same, so each realm keeps its tenant, its client id, its sealed client secret
+and whether the plugin is on, and each person keeps their account. At
+Microsoft, add the optional claim `auth_time` if an application asks for a new
+sign-in.
+
+This move has not been tried with this plugin. It was tried once by hand with
+[`@qauth-labs/plugin-google`](https://github.com/qauth-labs/plugin-google),
+a preset built the same way, over one database; there the configuration, the
+sealed secret and the account were kept. Try it on a copy of your database
+first.
 
 ## Develop
 
@@ -229,6 +285,10 @@ pnpm resolves a dependency version only once it has been on the registry for
 pnpm install
 pnpm run lint && pnpm run format:check && pnpm run typecheck && pnpm test
 ```
+
+`pnpm run build` compiles the package and then writes `qauth-plugin.json`, the
+manifest QAuth reads before any of the plugin's code. It is made from the
+compiled package: never edit or commit it.
 
 `pnpm test` runs the plugin SDK's preset kit (`checkUpstreamOidcPreset`) on a
 fixed tenant and both multi-tenant endpoints, and the unit tests of the config
@@ -244,7 +304,8 @@ It packs the plugin, builds QAuth's released server image with the plugin
 added as above, starts it with PostgreSQL, Redis and a mock of the identity
 platform that answers as `login.microsoftonline.com` and `graph.microsoft.com`,
 configures the plugin through the admin API and signs in through the server's
-pages. It checks that:
+redirects and its Interaction API, as the ceremony app's page does; no
+ceremony app runs. It checks that:
 
 - a full sign-in creates an account with the right attributes, keyed by the
   subject under its tenant's issuer, and the email is unverified by default;
@@ -254,7 +315,12 @@ pages. It checks that:
   with its own `tid` is accepted, and one whose issuer names another tenant,
   the endpoint, the template or another host, or that has no `tid`, is
   refused, as is the same subject from another tenant;
-- a change of tenant asks for the client secret again, which is write-only;
+- a person who declines at Microsoft is not signed in;
+- a sign-in that must be a new one goes to Microsoft with `prompt=login`,
+  `max_age=0` and a request for `auth_time`, and signs nobody in when
+  `auth_time` is absent or old;
+- a change of tenant asks for the client secret again, which is write-only,
+  and a change of the client id alone does not;
 - the access token, the ID token and the client secret are not in the
   database, the logs or the events;
 - with `PLUGIN_API_ENABLED` off, the boot skips the plugin and says why.

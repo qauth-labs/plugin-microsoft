@@ -12,6 +12,7 @@
 import {
   AUTH_METHOD_CONTRACT,
   AUTH_METHOD_PLUGIN_EXPORT,
+  authMethodPluginManifest,
   isUpstreamOidcPreset,
   UPSTREAM_OIDC_PRESET_EXPORT,
 } from '@qauth-labs/plugin-sdk';
@@ -81,6 +82,26 @@ describe('the package', () => {
   });
 });
 
+describe('a sign-in that must be a new one', () => {
+  it('asks Microsoft for prompt=login, which its documentation lists', () => {
+    expect(upstreamOidcPreset.loginPrompt).toBeUndefined();
+  });
+});
+
+describe('the manifest', () => {
+  it('describes the preset: its one secret member, and the tenant as what moves it', () => {
+    expect(authMethodPluginManifest(plugin)).toMatchObject({
+      contract: 'qauth-auth-method/1-rc.1',
+      kind: 'upstream-oidc-preset',
+      id: 'microsoft',
+      type: 'microsoft',
+      displayName: 'Microsoft',
+      secretPaths: ['clientSecret'],
+      secretDestinationMembers: ['tenant'],
+    });
+  });
+});
+
 describe('the preset kit', () => {
   // Acceptance: the contract kit passes.
   it('passes for a fixed tenant and for both multi-tenant endpoints', () => {
@@ -90,11 +111,23 @@ describe('the preset kit', () => {
     expect(report.checks).toEqual([
       'static',
       'config-schema',
+      'manifest',
       'upstream-config',
       'secret',
+      'client-assertions',
+      'secret-destination',
       'response-members',
       'identity-claims',
     ]);
+  });
+
+  it('would refuse it without the tenant among the members that move the secret', () => {
+    expect(() =>
+      checkUpstreamOidcPreset(
+        { ...upstreamOidcPreset, secretDestinationMembers: [] },
+        { configs: [configFor(TENANT), configFor('organizations')] }
+      )
+    ).toThrowError(/secretDestinationMembers/);
   });
 
   it('would refuse it with the issuer off its origins', () => {
@@ -179,7 +212,7 @@ describe('the provider config', () => {
     }
   );
 
-  it('names another issuer for each tenant, where the server binds the client secret', () => {
+  it('names another issuer for each tenant, where the server sends the client secret', () => {
     const issuers = [TENANT, OTHER_TENANT, 'organizations', 'common'].map(
       (tenant) => providerConfigFor(tenant).issuer
     );

@@ -8,6 +8,32 @@ release (RELEASING.md).
 
 ## [Unreleased]
 
+For QAuth 0.4. A realm keeps its configuration; the README's "Move from 0.1.0"
+has the steps.
+
+### Added
+
+- `qauth-plugin.json`, the manifest QAuth 0.4 reads before any of the plugin's
+  code. The build writes it from the compiled package, and CI checks that the
+  tarball holds it.
+
+### Changed
+
+- **Breaking**: the package needs QAuth 0.4. It is written against the
+  AuthMethod contract `qauth-auth-method/1-rc.1` and depends on
+  `@qauth-labs/plugin-sdk` `0.4.0`; QAuth 0.2 and 0.3 do not load it.
+- The preset names the tenant as what decides where the client secret is sent
+  (`secretDestinationMembers`): a configure that changes the tenant must send
+  the secret again, and one that changes only the client id keeps it.
+- Where an application asks for a new sign-in (`prompt=login`, `max_age`), the
+  request to Microsoft carries `prompt=login` and `max_age=0` and asks for
+  `auth_time`. Add the optional claim `auth_time` to the app registration:
+  without it in the ID token such a sign-in is refused.
+- The end-to-end suite runs QAuth's released `0.4.0` images and signs in
+  through the Interaction API. It also checks a sign-in that must be a new
+  one, a person who declines, and a change of the client id alone.
+- TypeScript 7, and current Vitest, Oxlint and Oxfmt.
+
 ## [0.1.0] - 2026-11-12
 
 The first release, on npm's `latest` dist-tag. Experimental: QAuth loads it

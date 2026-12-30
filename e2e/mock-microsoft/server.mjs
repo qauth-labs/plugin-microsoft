@@ -19,7 +19,7 @@
  * The suite drives it through a control API under `/_control/`: it sets the
  * ID token claims of the next sign-in (the tenant and the issuer included,
  * so it can make a token the platform itself would not, and see the server
- * refuse it), and reads back every token the mock issued and every call it
+ * refuse it), makes the next authorization answer that the person declined, and reads back every token the mock issued and every call it
  * answered, so it can look for those tokens in the server's database and
  * logs.
  *
@@ -61,6 +61,9 @@ let person = {
   preferred_username: 'first@contoso.example',
   email: 'first@contoso.example',
 };
+
+/** Whether the next authorization answers `access_denied`. */
+let declineNext = false;
 
 /** Issued codes: the request they answer, and the claims as they were then. */
 const codes = new Map();
@@ -230,6 +233,10 @@ function authorize(tenant, url, response) {
   if (query.get('code_challenge_method') !== 'S256' || query.get('code_challenge') === null) {
     return fail('invalid_request', 'PKCE with S256 is required');
   }
+  if (declineNext) {
+    declineNext = false;
+    return fail('access_denied', 'the user declined to consent');
+  }
   const code = `1.${randomBytes(48).toString('base64url')}`;
   codes.set(code, {
     tenant,
@@ -334,6 +341,10 @@ async function control(request, url, response) {
   if (request.method === 'PUT' && url.pathname === '/_control/person') {
     person = JSON.parse(await bodyOf(request));
     return json(response, 200, person);
+  }
+  if (request.method === 'PUT' && url.pathname === '/_control/decline-next') {
+    declineNext = true;
+    return json(response, 200, {});
   }
   if (request.method === 'GET' && url.pathname === '/_control/tokens') {
     return json(response, 200, issued);
