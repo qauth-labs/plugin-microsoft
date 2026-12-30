@@ -8,6 +8,8 @@ release (RELEASING.md).
 
 ## [Unreleased]
 
+## [0.2.0-rc.0]
+
 For QAuth 0.4. A realm keeps its configuration; the README's "Move from 0.1.0"
 has the steps.
 
@@ -81,6 +83,7 @@ The first release candidate. Experimental: QAuth loads it only with
 - A release workflow that stages the package on npm through trusted
   publishing, for a maintainer's approval with 2FA.
 
-[Unreleased]: https://github.com/qauth-labs/plugin-microsoft/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/qauth-labs/plugin-microsoft/compare/v0.2.0-rc.0...HEAD
+[0.2.0-rc.0]: https://github.com/qauth-labs/plugin-microsoft/compare/v0.1.0...v0.2.0-rc.0
 [0.1.0]: https://github.com/qauth-labs/plugin-microsoft/compare/v0.1.0-rc.0...v0.1.0
 [0.1.0-rc.0]: https://github.com/qauth-labs/plugin-microsoft/releases/tag/v0.1.0-rc.0
