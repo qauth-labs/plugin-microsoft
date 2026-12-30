@@ -4,8 +4,8 @@
  * Microsoft identity platform that answers as the platform's own hosts. The
  * server builds the sign-in method from the plugin's preset on its own OpenID
  * Connect client. The suite configures the plugin through the admin API, as
- * an operator does, and signs in through the server's own pages, as a
- * browser does.
+ * an operator does, and signs in as a browser and the ceremony app's page
+ * do: through the server's redirects and its Interaction API.
  *
  * Run it through e2e/run.sh.
  */
@@ -15,10 +15,13 @@ import { beforeAll, describe, expect, it } from 'vitest';
 
 import {
   Admin,
+  type AdminAnswer,
+  answerStep,
   browse,
   CookieJar,
   databaseDump,
-  formsOf,
+  declineNext,
+  interactionIdOf,
   issuedTokens,
   linkWithClass,
   literal,
@@ -28,8 +31,12 @@ import {
   mockCalls,
   mockClient,
   type MockPerson,
+  readStep,
+  SERVER,
   setPerson,
   sql,
+  STEPS,
+  type StepView,
 } from './harness.js';
 
 /** Where the test application wants the code; nothing listens there. */
@@ -84,10 +91,15 @@ function personOf(tenant: string, claims: Record<string, unknown> = {}): MockPer
 }
 
 /** The realm's state of the plugin, as the admin API reads it. */
-async function pluginState(): Promise<Record<string, unknown>> {
+async function readPlugin(): Promise<AdminAnswer> {
   const state = await admin.call('GET', '/plugins/microsoft');
   expect(state.status).toBe(200);
-  return state.body;
+  return state;
+}
+
+/** The body of {@link readPlugin}. */
+async function pluginState(): Promise<Record<string, unknown>> {
+  return (await readPlugin()).body;
 }
 
 /**
@@ -99,8 +111,9 @@ async function pluginState(): Promise<Record<string, unknown>> {
 async function configureWith(
   config: Record<string, unknown>,
   secret: 'seal' | 'keep'
-): Promise<{ status: number; body: Record<string, unknown> }> {
-  const body: Record<string, unknown> = { version: (await pluginState())['version'], config };
+): Promise<AdminAnswer> {
+  const current = await readPlugin();
+  const body: Record<string, unknown> = { version: current.body['version'], config };
   if (secret === 'seal') {
     const sealed = await admin.sealClientSecret(mockClient().clientSecret);
     expect(sealed.status).toBe(200);
@@ -110,6 +123,7 @@ async function configureWith(
   if (filed.status !== 201) return filed;
   admin.approve(String(filed.body['id']));
   return admin.call('POST', '/plugins/microsoft/config', body, {
+    'if-match': current.etag,
     'qauth-approval': String(filed.body['id']),
   });
 }
@@ -121,6 +135,7 @@ async function configure(tenant: string): Promise<void> {
   if (configured.body['enabled'] !== true) {
     const enableBody = { version: configured.body['version'] };
     const enabled = await admin.call('POST', '/plugins/microsoft/enable', enableBody, {
+      'if-match': configured.etag,
       'qauth-approval': await admin.approved('plugins.enable', enableBody),
     });
     expect(enabled.status, JSON.stringify(enabled.body)).toBe(200);
@@ -131,15 +146,17 @@ async function configure(tenant: string): Promise<void> {
 /** A sign-in started at the server and sent on to the identity platform. */
 interface StartedSignIn {
   readonly jar: CookieJar;
+  /** The application's PKCE verifier. */
+  readonly verifier: string;
   /** The platform's authorization request, as the server sent the browser there. */
   readonly providerUrl: URL;
 }
 
 /** An application asks the server to sign someone in through the plugin. */
-async function startSignIn(): Promise<StartedSignIn> {
+async function startSignIn(extra: Readonly<Record<string, string>> = {}): Promise<StartedSignIn> {
   const jar = new CookieJar();
   const verifier = randomBytes(32).toString('base64url');
-  const authorize = new URL('/oauth/authorize', 'http://localhost:3000');
+  const authorize = new URL('/oauth/authorize', SERVER);
   authorize.search = new URLSearchParams({
     response_type: 'code',
     client_id: clientId,
@@ -149,11 +166,12 @@ async function startSignIn(): Promise<StartedSignIn> {
     code_challenge: createHash('sha256').update(verifier).digest('base64url'),
     code_challenge_method: 'S256',
     qauth_upstream: 'microsoft',
+    ...extra,
   }).toString();
   const toStart = await browse(jar, authorize);
   expect(isRedirect(toStart)).toBe(true);
   const startUrl = toStart.headers.get('location') ?? '';
-  expect(startUrl).toMatch(/^\/ui\/upstream\/microsoft\/start\?/);
+  expect(startUrl).toMatch(/^\/interaction\/v1-rc\.0\/upstream\/microsoft\/start\?/);
   const start = await browse(jar, startUrl);
   const page = await start.text();
   expect(start.status, page).toBe(200);
@@ -161,7 +179,7 @@ async function startSignIn(): Promise<StartedSignIn> {
   expect(href).toBeDefined();
   const providerUrl = new URL(href ?? '');
   expect(providerUrl.searchParams.get('redirect_uri')).toBe(CALLBACK);
-  return { jar, providerUrl };
+  return { jar, verifier, providerUrl };
 }
 
 /**
@@ -176,64 +194,127 @@ async function atPlatform(providerUrl: URL): Promise<URL> {
   expect(isRedirect(answer), await answer.clone().text()).toBe(true);
   const back = new URL(answer.headers.get('location') ?? '');
   expect(`${back.origin}${back.pathname}`).toBe(CALLBACK);
-  expect(back.searchParams.get('error')).toBeNull();
   return back;
 }
 
-/**
- * Follow the server from the callback to the application, granting consent
- * on the way when the page asks; the code the application receives.
- */
-async function toApplication(jar: CookieJar, afterCallback: Response): Promise<string> {
-  let response = afterCallback;
-  for (let step = 0; step < 10; step += 1) {
-    const location = response.headers.get('location');
-    if (isRedirect(response) && location !== null) {
-      const next = new URL(location, 'http://localhost:3000');
-      if (next.href.startsWith(REDIRECT_URI)) {
-        const code = next.searchParams.get('code');
-        expect(next.searchParams.get('error')).toBeNull();
-        expect(code).not.toBeNull();
-        return code ?? '';
-      }
-      response = await browse(jar, next);
+/** The interaction whose page the browser was sent to. */
+function pageOf(response: Response): string {
+  expect(isRedirect(response)).toBe(true);
+  const id = interactionIdOf(new URL(response.headers.get('location') ?? '', SERVER));
+  expect(id, String(response.headers.get('location'))).toBeDefined();
+  return id ?? '';
+}
+
+/** What the person answers a step with, on the way to the application. */
+function answerTo(view: StepView): Record<string, unknown> {
+  switch (view.step) {
+    case STEPS.upstreamLink:
+      // No account holds this Microsoft account: start a new one.
+      expect(view.params[STEPS.upstreamLink]).toMatchObject({
+        provider: { provider: 'microsoft', name: 'Microsoft' },
+        create: true,
+      });
+      return { decision: 'create' };
+    case STEPS.profile:
+      return {};
+    case STEPS.consent:
+      return { decision: 'allow', remember: true };
+    default:
+      throw new Error(`unexpected step ${view.step}, error ${JSON.stringify(view.error)}`);
+  }
+}
+
+/** A sign-in that reached the application. */
+interface SignedIn {
+  readonly code: string;
+  /** The application's PKCE verifier. */
+  readonly verifier: string;
+  /** The steps the person was asked on the way, in order. */
+  readonly steps: readonly string[];
+  /** The provider's authorization request it went through. */
+  readonly providerUrl: URL;
+}
+
+/** Follow the server from the callback to the application, answering each step it asks. */
+async function toApplication(
+  jar: CookieJar,
+  afterCallback: Response
+): Promise<Omit<SignedIn, 'verifier' | 'providerUrl'>> {
+  expect(isRedirect(afterCallback), await afterCallback.clone().text()).toBe(true);
+  const steps: string[] = [];
+  let next = new URL(afterCallback.headers.get('location') ?? '', SERVER);
+  for (let hop = 0; hop < 10; hop += 1) {
+    if (next.href.startsWith(REDIRECT_URI)) {
+      expect(next.searchParams.get('error')).toBeNull();
+      const code = next.searchParams.get('code');
+      expect(code).not.toBeNull();
+      return { code: code ?? '', steps };
+    }
+    const id = interactionIdOf(next);
+    if (id === undefined) {
+      const response = await browse(jar, next);
+      expect(isRedirect(response), await response.clone().text()).toBe(true);
+      next = new URL(response.headers.get('location') ?? '', SERVER);
       continue;
     }
-    expect(response.status, `step ${String(step)}`).toBe(200);
-    const consent = formsOf(await response.text()).find(
-      (form) =>
-        form.action.endsWith('/ui/consent') ||
-        form.buttons.some((button) => button.name === 'decision' && button.value === 'allow')
-    );
-    expect(consent, 'a consent form').toBeDefined();
-    if (consent === undefined) break;
-    const form = new URLSearchParams(consent.fields);
-    form.set('decision', 'allow');
-    response = await browse(jar, consent.action, { method: 'POST', form });
+    let view = await readStep(id);
+    for (;;) {
+      // A step asked twice is an answer the server refused.
+      expect(steps, JSON.stringify(view)).not.toContain(view.step);
+      steps.push(view.step);
+      const answered = await answerStep(jar, id, view, answerTo(view));
+      if (answered.result === 'redirect') {
+        next = new URL(answered.location, SERVER);
+        break;
+      }
+      view = answered.interaction;
+    }
   }
   throw new Error('the server did not send the browser back to the application');
 }
 
-/** A whole sign-in of `person`; the provider's authorization request it went through. */
-async function signIn(person: MockPerson): Promise<URL> {
+/** A whole sign-in of `person`, in a new browser. */
+async function signIn(
+  person: MockPerson,
+  extra: Readonly<Record<string, string>> = {}
+): Promise<SignedIn> {
   await setPerson(person);
-  const { jar, providerUrl } = await startSignIn();
-  const back = await atPlatform(providerUrl);
-  const callback = await browse(jar, back);
-  expect(isRedirect(callback), await callback.clone().text()).toBe(true);
-  await toApplication(jar, callback);
-  return providerUrl;
+  const { jar, verifier, providerUrl } = await startSignIn(extra);
+  const callback = await browse(jar, await atPlatform(providerUrl));
+  return { ...(await toApplication(jar, callback)), verifier, providerUrl };
 }
 
-/** A sign-in of `person` the server refuses at its callback, with the one error page. */
-async function refusedSignIn(person: MockPerson): Promise<void> {
+/** The tokens the application redeems a code for. */
+async function redeem({ code, verifier }: SignedIn): Promise<Record<string, unknown>> {
+  const response = await fetch(`${SERVER}/oauth/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: REDIRECT_URI,
+      client_id: clientId,
+      code_verifier: verifier,
+    }).toString(),
+  });
+  const tokens = (await response.json()) as Record<string, unknown>;
+  expect(response.status, JSON.stringify(tokens)).toBe(200);
+  return tokens;
+}
+
+/**
+ * A sign-in of `person` the server refuses at its callback: the browser is
+ * back on the sign-in's page, which shows `error`.
+ */
+async function refusedSignIn(
+  person: MockPerson,
+  error: string,
+  extra: Readonly<Record<string, string>> = {}
+): Promise<void> {
   await setPerson(person);
-  const { jar, providerUrl } = await startSignIn();
-  const back = await atPlatform(providerUrl);
-  const callback = await browse(jar, back);
-  expect(callback.status).toBe(400);
-  expect(await callback.text()).toContain(ERROR_PAGE);
-  expect(callback.headers.get('location')).toBeNull();
+  const { jar, providerUrl } = await startSignIn(extra);
+  const view = await readStep(pageOf(await browse(jar, await atPlatform(providerUrl))));
+  expect(view).toMatchObject({ step: STEPS.upstream, error });
 }
 
 /** The accounts the credential of `sub` belongs to. */
@@ -290,12 +371,17 @@ async function serverCallsSince(before: number): Promise<MockCall[]> {
     .filter((call) => call.host === LOGIN_HOST || call.host === GRAPH_HOST);
 }
 
+/** The claims of a JWT, unverified: the suite reads what the server issued. */
+function claimsOf(jwt: string): Record<string, unknown> {
+  const payload = jwt.split('.')[1] ?? '';
+  return JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, unknown>;
+}
+
 beforeAll(async () => {
   const [master] = sql(`SELECT id FROM realms WHERE name = 'master'`);
   if (master === undefined) throw new Error('no master realm');
   realmId = master;
-  admin = await Admin.create(realmId);
-  const registered = await fetch('http://localhost:3000/oauth/register', {
+  const registered = await fetch(`${SERVER}/oauth/register`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -307,8 +393,9 @@ beforeAll(async () => {
       scope: 'openid',
     }),
   });
-  expect(registered.status).toBe(201);
+  expect(registered.status, await registered.clone().text()).toBe(201);
   clientId = ((await registered.json()) as { client_id: string }).client_id;
+  admin = await Admin.create(realmId, clientId);
 });
 
 describe('the boot', () => {
@@ -323,6 +410,7 @@ describe('the boot', () => {
     expect(loaded).toHaveLength(1);
     expect(loaded[0]).toContain('"kind":"upstream-oidc-preset"');
     expect(loaded[0]).toContain('"firstParty":false');
+    expect(loaded[0]).toContain('"contract":"qauth-auth-method/1-rc.1"');
   });
 
   // Acceptance: with PLUGIN_API_ENABLED off, the server skips the plugin and the boot says why.
@@ -340,7 +428,7 @@ describe('the boot', () => {
       type: 'microsoft',
       package: '@qauth-labs/plugin-microsoft',
       firstParty: false,
-      contract: 'qauth-auth-method/1-rc.0',
+      contract: 'qauth-auth-method/1-rc.1',
       displayName: 'Microsoft',
       enabled: false,
       secrets: [{ path: 'clientSecret', set: false }],
@@ -400,7 +488,9 @@ describe('sign-in with a fixed tenant', () => {
   it("creates the account of the tenant's person, the email unverified", async () => {
     const before = userCount();
     const callsBefore = (await mockCalls()).length;
-    const providerUrl = await signIn(ada);
+    const { providerUrl, steps } = await signIn(ada);
+    // The person was asked whether to start a new account.
+    expect(steps[0]).toBe(STEPS.upstreamLink);
 
     expect(`${providerUrl.origin}${providerUrl.pathname}`).toBe(
       `${LOGIN}/${TENANT}/oauth2/v2.0/authorize`
@@ -478,9 +568,10 @@ describe('sign-in with a fixed tenant', () => {
 
   it('signs the same person in to the same account, with a changed address and name', async () => {
     const before = userCount();
-    await signIn({ ...ada, email: 'ada.king@contoso.example', name: 'Ada King' });
+    const returning = await signIn({ ...ada, email: 'ada.king@contoso.example', name: 'Ada King' });
     expect(accountsOf(ada.sub)).toEqual([account]);
     expect(userCount()).toBe(before);
+    expect(returning.steps).not.toContain(STEPS.upstreamLink);
   });
 
   // Acceptance: a token from another tenant than the configured one is refused.
@@ -489,11 +580,22 @@ describe('sign-in with a fixed tenant', () => {
     const before = userCount();
     const refusedBefore = failedSignIns('invalid_response');
 
-    await refusedSignIn(stranger);
+    await refusedSignIn(stranger, 'provider_error');
 
     expect(failedSignIns('invalid_response')).toBe(refusedBefore + 1);
     expect(accountsOf(stranger.sub)).toEqual([]);
     expect(userCount()).toBe(before);
+  });
+
+  it('a person who declines at Microsoft is not signed in, and is told so', async () => {
+    const before = userCount();
+    const declinedBefore = failedSignIns('declined');
+    const tokensBefore = (await issuedTokens()).accessTokens.length;
+    await declineNext();
+    await refusedSignIn(ada, 'provider_declined');
+    expect(failedSignIns('declined')).toBe(declinedBefore + 1);
+    expect(userCount()).toBe(before);
+    expect((await issuedTokens()).accessTokens).toHaveLength(tokensBefore);
   });
 
   it('refuses a callback with a wrong state, and never redeems the code', async () => {
@@ -512,6 +614,73 @@ describe('sign-in with a fixed tenant', () => {
     expect(await refused.text()).toContain(ERROR_PAGE);
     expect(failedSignIns('transaction_mismatch')).toBe(mismatchesBefore + 1);
     expect((await issuedTokens()).accessTokens).toHaveLength(tokensBefore);
+  });
+});
+
+describe('a sign-in the application asks to be a new one', () => {
+  const now = () => Math.floor(Date.now() / 1000);
+
+  it.each([{ prompt: 'login' }, { max_age: '0' }])(
+    'asks Microsoft for prompt=login, max_age=0 and auth_time, for %o',
+    async (asked) => {
+      const { providerUrl } = await startSignIn(asked);
+      expect(providerUrl.searchParams.get('prompt')).toBe('login');
+      expect(providerUrl.searchParams.get('max_age')).toBe('0');
+      expect(JSON.parse(providerUrl.searchParams.get('claims') ?? '{}')).toEqual({
+        id_token: { auth_time: { essential: true } },
+      });
+    }
+  );
+
+  it("takes a sign-in Microsoft's auth_time says was just made, and tells the application when it was", async () => {
+    const authTime = now();
+    const signedIn = await signIn(personOf(TENANT, { auth_time: authTime }), { prompt: 'login' });
+    const tokens = await redeem(signedIn);
+    // QAuth's own sign-in time: after the person signed in at Microsoft.
+    const told = claimsOf(String(tokens['id_token']))['auth_time'];
+    expect(told).toBeGreaterThanOrEqual(authTime);
+    expect(told).toBeLessThanOrEqual(now());
+  });
+
+  describe.each([
+    ['names no auth_time, as without the optional claim', () => ({})],
+    ['names an old auth_time', () => ({ auth_time: now() - 86_400 })],
+  ])('when the ID token %s', (_case, claims) => {
+    it('does not sign in a person who has an account', async () => {
+      const known = personOf(TENANT);
+      await signIn(known);
+      const refusedBefore = failedSignIns('sign_in_not_fresh');
+      await refusedSignIn({ ...known, ...claims() }, 'provider_error', { prompt: 'login' });
+      expect(failedSignIns('sign_in_not_fresh')).toBe(refusedBefore + 1);
+    });
+
+    it('starts no account for a person who has none', async () => {
+      const stranger = personOf(TENANT, claims());
+      const before = userCount();
+      await setPerson(stranger);
+      const { jar, providerUrl } = await startSignIn({ prompt: 'login' });
+      const view = await readStep(pageOf(await browse(jar, await atPlatform(providerUrl))));
+      // Only the way to an account they already have is left.
+      expect(view.step).toBe(STEPS.upstreamLink);
+      expect(view.params[STEPS.upstreamLink]).toMatchObject({ create: false });
+      expect(accountsOf(stranger.sub)).toEqual([]);
+      expect(userCount()).toBe(before);
+    });
+  });
+});
+
+describe('a change of the client id alone', () => {
+  it('keeps the client secret: it goes to the same place', async () => {
+    const { clientId: registered } = mockClient();
+    for (const next of [crypto.randomUUID(), registered]) {
+      const configured = await configureWith({ tenant: TENANT, clientId: next }, 'keep');
+      expect(configured.status, JSON.stringify(configured.body)).toBe(200);
+      expect(configured.body).toMatchObject({
+        enabled: true,
+        config: { tenant: TENANT, clientId: next },
+        secrets: [{ path: 'clientSecret', set: true }],
+      });
+    }
   });
 });
 
@@ -552,7 +721,7 @@ describe('sign-in through the organizations endpoint', () => {
   // Acceptance: a multi-tenant token whose issuer matches the template is accepted.
   it("accepts a token whose issuer is the template with the token's own tid", async () => {
     const callsBefore = (await mockCalls()).length;
-    const providerUrl = await signIn(grace);
+    const { providerUrl } = await signIn(grace);
 
     expect(`${providerUrl.origin}${providerUrl.pathname}`).toBe(
       `${LOGIN}/organizations/oauth2/v2.0/authorize`
@@ -588,7 +757,7 @@ describe('sign-in through the organizations endpoint', () => {
     const before = userCount();
     const refusedBefore = failedSignIns('invalid_response');
 
-    await refusedSignIn(person);
+    await refusedSignIn(person, 'provider_error');
 
     expect(failedSignIns('invalid_response')).toBe(refusedBefore + 1);
     expect(accountsOf(person.sub)).toEqual([]);
@@ -599,7 +768,8 @@ describe('sign-in through the organizations endpoint', () => {
     const before = userCount();
     const refusedBefore = failedSignIns('issuer_mismatch');
 
-    await refusedSignIn({ ...grace, tid: TENANT });
+    // The page does not say that an account holds the subject.
+    await refusedSignIn({ ...grace, tid: TENANT }, 'unknown_identity');
 
     expect(failedSignIns('issuer_mismatch')).toBe(refusedBefore + 1);
     expect(credentialIssuerOf(grace.sub)).toBe(issuerOf(OTHER_TENANT));
@@ -614,7 +784,7 @@ describe('sign-in through the common endpoint', () => {
       preferred_username: 'ada@outlook.example',
       email: 'ada@outlook.example',
     });
-    const providerUrl = await signIn(personal);
+    const { providerUrl } = await signIn(personal);
 
     expect(`${providerUrl.origin}${providerUrl.pathname}`).toBe(
       `${LOGIN}/common/oauth2/v2.0/authorize`
