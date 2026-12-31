@@ -8,6 +8,14 @@ release (RELEASING.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- The README and the entry for `0.2.0-rc.0` said that without a recent
+  `auth_time` a sign-in that must be a new one is always refused.
+  They now say who can still finish it (a person whose account has a passkey or
+  an authenticator app) and which requests need such a sign-in. Only the text
+  changes.
+
 ## [0.2.0] - 2026-12-30
 
 The release for QAuth 0.4, on npm's `latest` dist-tag. **Breaking**: QAuth 0.2
@@ -52,7 +60,8 @@ has the steps.
 - Where an application asks for a new sign-in (`prompt=login`, `max_age`), the
   request to Microsoft carries `prompt=login` and `max_age=0` and asks for
   `auth_time`. Add the optional claim `auth_time` to the app registration:
-  without it in the ID token such a sign-in is refused.
+  without it in the ID token a person is asked for their account's passkey or
+  authenticator app instead, and one whose account has neither is refused.
 - The end-to-end suite runs QAuth's released `0.4.0` images and signs in
   through the Interaction API. It also checks a sign-in that must be a new
   one, a person who declines, and a change of the client id alone.
