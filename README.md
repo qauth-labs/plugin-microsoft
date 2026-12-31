@@ -91,8 +91,19 @@ keeps the stored secret.
 An application asks for one with `prompt=login` or `max_age`. QAuth then sends
 Microsoft `prompt=login`, which makes the person enter their credentials again,
 with `max_age=0` and a request for the `auth_time` claim, and the ID token's
-`auth_time` decides: without it, or with an old one, nobody is signed in and no
-account is started.
+`auth_time` decides. Without it, or with an old one, the provider's word alone
+does not complete the request:
+
+- a person whose account has a passkey or an authenticator app is asked for it,
+  and the sign-in goes on once they prove it;
+- a person whose account has neither is not signed in, also when it has a
+  password;
+- a person who has no account is offered no new one, only to join one they sign
+  in to another way.
+
+The same holds for the other requests that need a new sign-in: one that starts
+a set-up with `qauth_action`, one for a scope QAuth's step-up guards, and the
+sign-in to an account that another sign-in is being linked to.
 
 `auth_time` is one of the platform's
 [optional claims](https://learn.microsoft.com/en-us/entra/identity-platform/optional-claims-reference):
@@ -141,8 +152,8 @@ application:
   `microsoftRedirectUri(realmOrigin)` of this package builds it.
 - **Certificates & secrets**: add a client secret and keep its value.
 - **Token configuration**: add the optional ID token claims `email` and, for
-  verified addresses, `xms_edov`; `auth_time`, for applications that ask for
-  a new sign-in; `given_name` and `family_name` if you want them.
+  verified addresses, `xms_edov`; `auth_time`, for sign-ins that must be new
+  ones; `given_name` and `family_name` if you want them.
 
 Keep the **Application (client) ID** and, for a fixed tenant, the
 **Directory (tenant) ID** from the registration's overview.
@@ -267,7 +278,7 @@ No realm is configured again: the plugin's name, type and callback are the
 same, so each realm keeps its tenant, its client id, its sealed client secret
 and whether the plugin is on, and each person keeps their account. At
 Microsoft, add the optional claim `auth_time` if an application asks for a new
-sign-in.
+sign-in, or QAuth needs one itself.
 
 This move has not been tried with this plugin. It was tried once by hand with
 [`@qauth-labs/plugin-google`](https://github.com/qauth-labs/plugin-google),
@@ -318,8 +329,9 @@ ceremony app runs. It checks that:
   refused, as is the same subject from another tenant;
 - a person who declines at Microsoft is not signed in;
 - a sign-in that must be a new one goes to Microsoft with `prompt=login`,
-  `max_age=0` and a request for `auth_time`, and signs nobody in when
-  `auth_time` is absent or old;
+  `max_age=0` and a request for `auth_time`, and when `auth_time` is absent or
+  old, it does not sign in an account that has no passkey and no authenticator
+  app, and creates none;
 - a change of tenant asks for the client secret again, which is write-only,
   and a change of the client id alone does not;
 - the access token, the ID token and the client secret are not in the
